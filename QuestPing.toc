@@ -2,6 +2,8 @@
 ## Title: QuestPing
 ## Notes: Integrates Blizzard quest navigation with TomTom, using travel-smart routing and POI fallbacks.
 ## Author: in4mium
+## IconTexture: Interface\AddOns\QuestPing\Art\QuestPingLogo
+## Category: Navigation
 ## Version: 0.1.0
 ## License: GNU General Public License v2 or later
 ## SavedVariables: QuestPingDB
