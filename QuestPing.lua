@@ -16,25 +16,26 @@
 -- Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 -- QuestPing
--- Automatically sends your supertracked quest location to TomTom (lazy-loaded)
+-- Automatically routes your *currently supertracked selection* to TomTom (lazy-loaded)
 -- Retail 12.0.0+ (Interface: 120000)
 --
--- Drop-in version with:
+-- Selection rules:
+--  - If a quest is supertracked: route quest (NextWaypoint/POI via TravelSmart)
+--  - Else if user waypoint is supertracked: route user pin
+--  - Else if a supertracked map pin exists: route that pin
+--  - Else: clear
+--
+-- Includes:
 --  - Lazy TomTom load + one-time "not installed" warning
 --  - /qp status|popup|debug|clear
---  - Retry logic when GetNextWaypoint() returns nil
+--  - Retry logic when GetNextWaypoint() returns nil (quests only)
 --  - Zone refresh events
 --  - POI fallback (searches current map, quest POI map, and parent maps; unambiguous only)
---  - Clears arrow immediately when supertracked quest changes
---  - TRAVEL-SMART MODE:
---      * If NextWaypoint off-map: convert to player map when possible; else allow ancestor-layer; else reject
---      * If NextWaypoint nil: use POI only when safe (convertible or ancestor-layer)
---      * NEW: When both exist and off-map, prefer POI only when NW is not locally usable OR POI is clearly more local
+--  - TRAVEL-SMART MODE for quest routing
 --  - World-space conversion with correct 12.x GetMapPosFromWorldPos signature handling
---  - Copyable status popup (EditBox you can select/copy)
---  - EXTRA DEBUG (new): parent chains, quest POI map, supertracked pin info, objectives (best-effort)
---  - NEW DEBUG: POI conversion diagnostics (off-map + convertible + converted coords)
---  - Correctness-first: will refuse to set a waypoint when both signals are unsafe
+--  - Copyable status popup
+--  - Diagnostics for NW/POI/UserWaypoint/SuperTrackedPin conversions
+--  - Updates instantly on SUPER_TRACKING_CHANGED and USER_WAYPOINT_UPDATED
 
 local f = CreateFrame("Frame")
 
@@ -54,7 +55,10 @@ local state = {
   retryTimerActive = false,
 
   lastSource = nil,        -- "NextWaypoint" | "NextWaypointConverted" | "NextWaypointAncestor"
-                           -- | "POI" | "POIConverted" | "POIAncestor" | nil
+                           -- | "POI" | "POIConverted" | "POIAncestor"
+                           -- | "UserWaypoint" | "UserWaypointConverted" | "UserWaypointAncestor"
+                           -- | "SuperTrackedPin" | "SuperTrackedPinConverted" | "SuperTrackedPinAncestor"
+                           -- | nil
   lastPOIMapUsed = nil,
   lastMode = "TravelSmart",
 
@@ -81,6 +85,22 @@ local state = {
   lastNWOffMap = nil,
   lastNWConvertibleToPlayer = nil,
   lastNWConvertedTarget = nil, -- mapID
+
+  -- user waypoint (map pin) diagnostics
+  lastUWOffMap = nil,
+  lastUWConvertibleToPlayer = nil,
+  lastUWConvertedTarget = nil,
+  lastUWConvertedX = nil,
+  lastUWConvertedY = nil,
+  lastUWRejectReason = nil,
+
+  -- supertracked pin diagnostics
+  lastSTPinOffMap = nil,
+  lastSTPinConvertibleToPlayer = nil,
+  lastSTPinConvertedTarget = nil,
+  lastSTPinConvertedX = nil,
+  lastSTPinConvertedY = nil,
+  lastSTPinRejectReason = nil,
 }
 
 local PREFIX = "|cFF4AA3FFQuestPing:|r"
@@ -276,15 +296,16 @@ local function FormatChain(chain)
 end
 
 local function IsAbstractMap(mapID)
-  -- "abstract" maps are world/continent where an arrow is usually not helpful unless it's all we have
   local info = GetMapInfoSafe(mapID)
   if not info then return false end
   local t = info.mapType
   return t == Enum.UIMapType.World or t == Enum.UIMapType.Continent
 end
 
+-- Forward declaration; ConvertMapPos is defined later.
+function ConvertMapPos(fromMapID, fromX, fromY, toMapID) return nil end
+
 local function FirstConvertibleTargetInPlayerChain(fromMapID, fromX, fromY, playerMapID)
-  -- Try converting into playerMap first, then up its ancestry chain
   if not (fromMapID and fromX and fromY and playerMapID) then return nil end
   local chain = GetParentChainIncludingSelf(playerMapID, 10)
   for _, targetMap in ipairs(chain) do
@@ -347,6 +368,18 @@ local function ClearTrackingState()
   state.lastPOIConvertedX, state.lastPOIConvertedY = nil, nil
   state.lastPOIConvertedTarget = nil
   state.lastPOIRejectReason = nil
+
+  state.lastUWOffMap = nil
+  state.lastUWConvertibleToPlayer = nil
+  state.lastUWConvertedTarget = nil
+  state.lastUWConvertedX, state.lastUWConvertedY = nil, nil
+  state.lastUWRejectReason = nil
+
+  state.lastSTPinOffMap = nil
+  state.lastSTPinConvertibleToPlayer = nil
+  state.lastSTPinConvertedTarget = nil
+  state.lastSTPinConvertedX, state.lastSTPinConvertedY = nil, nil
+  state.lastSTPinRejectReason = nil
 
   RemoveWaypoint()
 end
@@ -569,6 +602,43 @@ local function RequestWaypoint(mapID, x, y, questID, source, poiMapUsed)
   end
 end
 
+-- For non-quest routing (pins)
+local function RequestWaypointCustom(mapID, x, y, title, source, poiMapUsed)
+  title = title or "Waypoint"
+  state.pending = {
+    mapID = mapID, x = x, y = y,
+    questID = 0,
+    title = title,
+    source = source,
+    poiMapUsed = poiMapUsed,
+  }
+
+  if TomTomAvailable() then
+    ApplyPendingIfPossible()
+    return
+  end
+
+  local loaded
+  if C_AddOns and C_AddOns.LoadAddOn then
+    loaded = C_AddOns.LoadAddOn("TomTom")
+  elseif LoadAddOn then
+    loaded = LoadAddOn("TomTom")
+  end
+
+  if not loaded then
+    if not IsTomTomInstalled() then
+      WarnTomTomMissingOnce()
+    else
+      if not state.tomtomMissingWarned then
+        state.tomtomMissingWarned = true
+        print(PREFIX .. " TomTom is installed but could not be loaded (disabled or incompatible).")
+      end
+    end
+  else
+    ApplyPendingIfPossible()
+  end
+end
+
 -- ------------------------------------------------------------
 -- Travel-smart resolution logic (refined)
 -- ------------------------------------------------------------
@@ -586,6 +656,18 @@ local function ResetTravelDecisionDiagnostics()
   state.lastPOIConvertedX, state.lastPOIConvertedY = nil, nil
   state.lastPOIConvertedTarget = nil
   state.lastPOIRejectReason = nil
+
+  state.lastUWOffMap = nil
+  state.lastUWConvertibleToPlayer = nil
+  state.lastUWConvertedTarget = nil
+  state.lastUWConvertedX, state.lastUWConvertedY = nil, nil
+  state.lastUWRejectReason = nil
+
+  state.lastSTPinOffMap = nil
+  state.lastSTPinConvertibleToPlayer = nil
+  state.lastSTPinConvertedTarget = nil
+  state.lastSTPinConvertedX, state.lastSTPinConvertedY = nil, nil
+  state.lastSTPinRejectReason = nil
 end
 
 local function ComputePOIDiagnostics(playerMap, pm, px, py)
@@ -596,7 +678,6 @@ local function ComputePOIDiagnostics(playerMap, pm, px, py)
   end
   state.lastPOIOffMap = (pm ~= playerMap) and "yes" or "no"
 
-  -- Try converting into playerMap (and its chain for stability)
   local tgt, cx, cy = FirstConvertibleTargetInPlayerChain(pm, px, py, playerMap)
   if tgt and cx and cy then
     state.lastPOIConvertibleToPlayer = "yes"
@@ -622,6 +703,62 @@ local function ComputeNWDiagnostics(playerMap, nm, nx, ny)
     state.lastNWConvertedX, state.lastNWConvertedY = cx, cy
   else
     state.lastNWConvertibleToPlayer = "no"
+  end
+end
+
+-- ------------------------------------------------------------
+-- User Waypoint helpers
+-- ------------------------------------------------------------
+
+local function GetUserWaypointSafe()
+  if not (C_Map and C_Map.HasUserWaypoint and C_Map.GetUserWaypoint) then return nil end
+  if not C_Map.HasUserWaypoint() then return nil end
+
+  local uwp = C_Map.GetUserWaypoint()
+  if not uwp or type(uwp) ~= "table" then return nil end
+  if not uwp.uiMapID then return nil end
+  if not uwp.position or not uwp.position.x or not uwp.position.y then return nil end
+
+  return uwp.uiMapID, uwp.position.x, uwp.position.y
+end
+
+local function ComputeUWDiagnostics(playerMap, um, ux, uy)
+  if not (playerMap and um and ux and uy) then
+    state.lastUWOffMap = nil
+    state.lastUWConvertibleToPlayer = nil
+    return
+  end
+  state.lastUWOffMap = (um ~= playerMap) and "yes" or "no"
+
+  local tgt, cx, cy = FirstConvertibleTargetInPlayerChain(um, ux, uy, playerMap)
+  if tgt and cx and cy then
+    state.lastUWConvertibleToPlayer = "yes"
+    state.lastUWConvertedTarget = tgt
+    state.lastUWConvertedX, state.lastUWConvertedY = cx, cy
+  else
+    state.lastUWConvertibleToPlayer = "no"
+  end
+end
+
+-- ------------------------------------------------------------
+-- Supertracked pin helpers
+-- ------------------------------------------------------------
+
+local function ComputeSTPinDiagnostics(playerMap, pm, px, py)
+  if not (playerMap and pm and px and py) then
+    state.lastSTPinOffMap = nil
+    state.lastSTPinConvertibleToPlayer = nil
+    return
+  end
+  state.lastSTPinOffMap = (pm ~= playerMap) and "yes" or "no"
+
+  local tgt, cx, cy = FirstConvertibleTargetInPlayerChain(pm, px, py, playerMap)
+  if tgt and cx and cy then
+    state.lastSTPinConvertibleToPlayer = "yes"
+    state.lastSTPinConvertedTarget = tgt
+    state.lastSTPinConvertedX, state.lastSTPinConvertedY = cx, cy
+  else
+    state.lastSTPinConvertibleToPlayer = "no"
   end
 end
 
@@ -672,6 +809,131 @@ local function UsePOI(playerMap, questID, pm, px, py)
   return true
 end
 
+local function UseUserWaypoint(playerMap, um, ux, uy)
+  if playerMap and um ~= playerMap then
+    if state.lastUWConvertibleToPlayer == "yes"
+      and state.lastUWConvertedTarget
+      and state.lastUWConvertedX and state.lastUWConvertedY
+    then
+      state.lastDecision = ("Using UserWaypoint (converted -> player chain %d)"):format(state.lastUWConvertedTarget)
+      RequestWaypointCustom(state.lastUWConvertedTarget, state.lastUWConvertedX, state.lastUWConvertedY, "Map Pin", "UserWaypointConverted")
+      return true
+    end
+
+    if IsInPlayerAncestryChain(um, playerMap) and (not IsInstanceLikeMap(um)) then
+      state.lastDecision = "Using UserWaypoint (ancestor-layer)"
+      RequestWaypointCustom(um, ux, uy, "Map Pin", "UserWaypointAncestor")
+      return true
+    end
+
+    state.lastUWRejectReason = "UserWaypoint off-map; not convertible to player chain and not safe ancestor"
+    return false
+  end
+
+  state.lastDecision = "Using UserWaypoint"
+  RequestWaypointCustom(um, ux, uy, "Map Pin", "UserWaypoint")
+  return true
+end
+
+local function ExtractXY(pos)
+  if not pos then return nil end
+  if type(pos) == "table" then
+    if pos.x and pos.y then return pos.x, pos.y end
+    if pos[1] and pos[2] then return pos[1], pos[2] end
+  end
+  return nil
+end
+
+local function GetSuperTrackedPinPosBestEffort()
+  if not (C_SuperTrack and C_SuperTrack.GetSuperTrackedMapPin) then return nil end
+  local pin = C_SuperTrack.GetSuperTrackedMapPin()
+  if type(pin) ~= "table" then return nil end
+
+  local mapID = pin.uiMapID or pin.mapID
+
+  local x, y
+  x, y = ExtractXY(pin.position)
+  if not x then x, y = ExtractXY(pin.normalizedPosition) end
+
+  if (not x) and type(pin.GetPosition) == "function" then
+    local ok, p = pcall(function() return pin:GetPosition() end)
+    if ok then
+      x, y = ExtractXY(p)
+    end
+  end
+
+  if (not mapID) and type(pin.GetMap) == "function" then
+    local ok, m = pcall(function() return pin:GetMap() end)
+    if ok then mapID = m end
+  end
+
+  if mapID and x and y then
+    return mapID, x, y
+  end
+  return nil
+end
+
+local function UseSuperTrackedPin(playerMap, pm, px, py)
+  if playerMap and pm ~= playerMap then
+    if state.lastSTPinConvertibleToPlayer == "yes"
+      and state.lastSTPinConvertedTarget
+      and state.lastSTPinConvertedX and state.lastSTPinConvertedY
+    then
+      state.lastDecision = ("Using SuperTrackedPin (converted -> player chain %d)"):format(state.lastSTPinConvertedTarget)
+      RequestWaypointCustom(state.lastSTPinConvertedTarget, state.lastSTPinConvertedX, state.lastSTPinConvertedY, "SuperTracked Pin", "SuperTrackedPinConverted")
+      return true
+    end
+
+    if IsInPlayerAncestryChain(pm, playerMap) and (not IsInstanceLikeMap(pm)) then
+      state.lastDecision = "Using SuperTrackedPin (ancestor-layer)"
+      RequestWaypointCustom(pm, px, py, "SuperTracked Pin", "SuperTrackedPinAncestor")
+      return true
+    end
+
+    state.lastSTPinRejectReason = "SuperTrackedPin off-map; not convertible to player chain and not safe ancestor"
+    return false
+  end
+
+  state.lastDecision = "Using SuperTrackedPin"
+  RequestWaypointCustom(pm, px, py, "SuperTracked Pin", "SuperTrackedPin")
+  return true
+end
+
+-- ------------------------------------------------------------
+-- Selection resolution (the important part)
+-- ------------------------------------------------------------
+
+local function GetSuperTrackingSelection()
+  -- Returns: mode, a, b, c
+  -- mode == "quest": a=questID
+  -- mode == "userwaypoint": a=uiMapID, b=x, c=y
+  -- mode == "mapPin": a=uiMapID, b=x, c=y
+  -- mode == nil: nothing supertracked
+
+  local qid = (C_SuperTrack and C_SuperTrack.GetSuperTrackedQuestID and C_SuperTrack.GetSuperTrackedQuestID()) or 0
+  if qid and qid ~= 0 then
+    return "quest", qid
+  end
+
+  if C_SuperTrack and C_SuperTrack.IsSuperTrackingUserWaypoint and C_SuperTrack.IsSuperTrackingUserWaypoint() then
+    local um, ux, uy = GetUserWaypointSafe()
+    if um and ux and uy then
+      return "userwaypoint", um, ux, uy
+    end
+  end
+
+  local pm, px, py = GetSuperTrackedPinPosBestEffort()
+  if pm and px and py then
+    return "mapPin", pm, px, py
+  end
+
+  return nil
+end
+
+-- ------------------------------------------------------------
+-- Quest resolution (TravelSmart)
+-- ------------------------------------------------------------
+
 local function TryResolveAndSendWaypoint(questID)
   ResetTravelDecisionDiagnostics()
 
@@ -679,24 +941,12 @@ local function TryResolveAndSendWaypoint(questID)
   local nm,nx,ny = GetQuestWaypoint(questID)
   local pm,px,py = GetQuestPOIWaypointBestEffort(questID)
 
-  -- Precompute diagnostics for status + decision logic
   if playerMap and nm and nx and ny then
     ComputeNWDiagnostics(playerMap, nm, nx, ny)
   end
   if playerMap and pm and px and py then
     ComputePOIDiagnostics(playerMap, pm, px, py)
   end
-
-  -- ----------------------------------------------------------
-  -- Decision rule (exact conservative rule set)
-  --
-  -- Prefer POI over NextWaypoint ONLY IF:
-  --   1) NW is off-map AND (NW not convertible to player chain OR NW converts only to abstract maps),
-  --   2) POI is unambiguous (already enforced),
-  --   3) POI is convertible to player chain OR safe ancestor-layer,
-  -- Otherwise:
-  --   - Prefer NW (converted if possible, else ancestor-layer if safe).
-  -- ----------------------------------------------------------
 
   if nm and nx and ny then
     local nwOffMap = playerMap and (nm ~= playerMap)
@@ -706,29 +956,23 @@ local function TryResolveAndSendWaypoint(questID)
     if nwOffMap and poiExists then
       local poiConvertible = (state.lastPOIConvertibleToPlayer == "yes")
 
-      -- Determine if NW conversion target is "abstract" (world/continent)
       local nwConvertedTarget = state.lastNWConvertedTarget
       local nwConvertsToAbstractOnly = false
       if nwConvertible and nwConvertedTarget then
-        -- If the conversion target is world/continent, that's usually less actionable than a zone-level POI conversion.
         nwConvertsToAbstractOnly = IsAbstractMap(nwConvertedTarget)
       else
-        nwConvertsToAbstractOnly = true -- treat as not locally usable
+        nwConvertsToAbstractOnly = true
       end
 
-      -- POI is "more local" if it converts and the target is not abstract (ideally zone/area)
       local poiConvertedTarget = state.lastPOIConvertedTarget
       local poiIsClearlyMoreLocal =
         poiConvertible and poiConvertedTarget and (not IsAbstractMap(poiConvertedTarget)) and nwConvertsToAbstractOnly
 
       local shouldPreferPOI =
-        -- NW not locally usable OR NW conversion is too abstract
         ((not nwConvertible) or nwConvertsToAbstractOnly)
         and
-        -- POI provides a usable local target or at least a safe ancestor fallback
         (poiConvertible or (playerMap and IsAncestorMap(pm, playerMap, 10) and (not IsInstanceLikeMap(pm)) and (not IsInstanceLikeMap(playerMap))))
         and
-        -- If NW is convertible and non-abstract, we do NOT prefer POI
         (poiIsClearlyMoreLocal or (not nwConvertible) or nwConvertsToAbstractOnly)
 
       if shouldPreferPOI then
@@ -736,16 +980,13 @@ local function TryResolveAndSendWaypoint(questID)
         if UsePOI(playerMap, questID, pm, px, py) then
           return true
         end
-        -- If POI fails unexpectedly, fall through to NW
         state.lastDecision = "TravelSmart: POI preferred but unusable; falling back to NextWaypoint"
       end
     end
 
-    -- Default: use NextWaypoint
     return UseNextWaypoint(playerMap, questID, nm, nx, ny)
   end
 
-  -- NextWaypoint is nil: POI fallback only when safe
   if pm and px and py then
     return UsePOI(playerMap, questID, pm, px, py)
   end
@@ -755,7 +996,7 @@ local function TryResolveAndSendWaypoint(questID)
 end
 
 -- ------------------------------------------------------------
--- Retry logic
+-- Retry logic (quests only)
 -- ------------------------------------------------------------
 
 local function ScheduleRetry()
@@ -806,6 +1047,15 @@ local function BuildStatusText_Unsafe()
   add(("Mode: %s"):format(state.lastMode or "TravelSmart"))
   if state.lastDecision then add(("Decision: %s"):format(state.lastDecision)) end
 
+  local selMode, selA, selB, selC = GetSuperTrackingSelection()
+  add(("SuperTrackingSelection: %s"):format(selMode or "none"))
+  if selMode == "quest" then
+    add(("SelectedQuestID: %d"):format(selA))
+  elseif selMode == "userwaypoint" or selMode == "mapPin" then
+    add(("SelectedTarget: map=%d x=%.4f y=%.4f"):format(selA, selB, selC))
+    add(("SelectedTargetInfo: %s"):format(MapInfoLine(selA)))
+  end
+
   local playerMap = (C_Map and C_Map.GetBestMapForUnit) and C_Map.GetBestMapForUnit("player") or nil
   if playerMap then
     add(("PlayerMap: %d"):format(playerMap))
@@ -820,6 +1070,60 @@ local function BuildStatusText_Unsafe()
   local questID = state.questID
   if not questID or questID == 0 then
     add("SuperTrackedQuest: none")
+
+    if C_SuperTrack and C_SuperTrack.GetSuperTrackedMapPin then
+      local pin, pinErr = SafeCall("GetSuperTrackedMapPin", function()
+        return C_SuperTrack.GetSuperTrackedMapPin()
+      end)
+      if pinErr then
+        add(("SuperTrackedMapPin: %s"):format(pinErr))
+      elseif pin == nil then
+        add("SuperTrackedMapPin: nil")
+      else
+        add(("SuperTrackedMapPin: %s"):format(type(pin) == "table" and "table" or tostring(pin)))
+      end
+    else
+      add("SuperTrackedMapPin: (API unavailable)")
+    end
+
+    if C_SuperTrack and C_SuperTrack.IsSuperTrackingUserWaypoint then
+      add(("IsSuperTrackingUserWaypoint: %s"):format(tostring(C_SuperTrack.IsSuperTrackingUserWaypoint())))
+    end
+
+    if C_Map and C_Map.GetUserWaypoint then
+      local uwp, uwpErr = SafeCall("GetUserWaypoint", function() return C_Map.GetUserWaypoint() end)
+      if uwpErr then
+        add(("UserWaypoint: %s"):format(uwpErr))
+      elseif uwp then
+        add(("UserWaypoint: %s"):format(type(uwp) == "table" and "table" or tostring(uwp)))
+        if type(uwp) == "table" then
+          if uwp.uiMapID then add(("UserWaypoint.uiMapID: %s"):format(tostring(uwp.uiMapID))) end
+          if uwp.position and uwp.position.x and uwp.position.y then
+            add(("UserWaypoint.pos: %.4f, %.4f"):format(uwp.position.x, uwp.position.y))
+          end
+        end
+      else
+        add("UserWaypoint: nil")
+      end
+    end
+
+    if state.lastUWConvertibleToPlayer then
+      add(("UserWaypointConvertibleToPlayer: %s"):format(state.lastUWConvertibleToPlayer))
+      if state.lastUWConvertedTarget and state.lastUWConvertedX and state.lastUWConvertedY then
+        add(("UserWaypointConverted: map=%d x=%.4f y=%.4f"):format(state.lastUWConvertedTarget, state.lastUWConvertedX, state.lastUWConvertedY))
+        add(("UserWaypointConvertedTargetInfo: %s"):format(MapInfoLine(state.lastUWConvertedTarget)))
+      end
+      if state.lastUWRejectReason then add(("UserWaypointRejectReason: %s"):format(state.lastUWRejectReason)) end
+    end
+    if state.lastSTPinConvertibleToPlayer then
+      add(("SuperTrackedPinConvertibleToPlayer: %s"):format(state.lastSTPinConvertibleToPlayer))
+      if state.lastSTPinConvertedTarget and state.lastSTPinConvertedX and state.lastSTPinConvertedY then
+        add(("SuperTrackedPinConverted: map=%d x=%.4f y=%.4f"):format(state.lastSTPinConvertedTarget, state.lastSTPinConvertedX, state.lastSTPinConvertedY))
+        add(("SuperTrackedPinConvertedTargetInfo: %s"):format(MapInfoLine(state.lastSTPinConvertedTarget)))
+      end
+      if state.lastSTPinRejectReason then add(("SuperTrackedPinRejectReason: %s"):format(state.lastSTPinRejectReason)) end
+    end
+
     add(("TomTom: %s"):format(TomTomAvailable() and "loaded" or (IsTomTomInstalled() and "installed-not-loaded" or "not-installed")))
     add(("Retry: %s (%d/8)"):format(state.retryTimerActive and "active" or "idle", state.retryCount or 0))
     return table.concat(lines, "\n")
@@ -870,62 +1174,6 @@ local function BuildStatusText_Unsafe()
     add("POI: none (missing or ambiguous)")
   end
 
-  if C_SuperTrack and C_SuperTrack.GetSuperTrackedMapPin then
-    local pin, pinErr = SafeCall("GetSuperTrackedMapPin", function()
-      return C_SuperTrack.GetSuperTrackedMapPin()
-    end)
-    if pinErr then
-      add(("SuperTrackedMapPin: %s"):format(pinErr))
-    elseif pin == nil then
-      add("SuperTrackedMapPin: nil")
-    else
-      add(("SuperTrackedMapPin: %s"):format(type(pin) == "table" and "table" or tostring(pin)))
-      if type(pin) == "table" then
-        local fields = {}
-        for k,v in pairs(pin) do
-          fields[#fields+1] = tostring(k) .. "=" .. tostring(v)
-        end
-        table.sort(fields)
-        add(("SuperTrackedMapPinFields: %s"):format(table.concat(fields, ", ")))
-      end
-    end
-  else
-    add("SuperTrackedMapPin: (API unavailable)")
-  end
-
-  if C_Map and C_Map.GetUserWaypoint then
-    local uwp, uwpErr = SafeCall("GetUserWaypoint", function() return C_Map.GetUserWaypoint() end)
-    if uwpErr then
-      add(("UserWaypoint: %s"):format(uwpErr))
-    elseif uwp then
-      add(("UserWaypoint: %s"):format(type(uwp) == "table" and "table" or tostring(uwp)))
-      if type(uwp) == "table" then
-        if uwp.uiMapID then add(("UserWaypoint.uiMapID: %s"):format(tostring(uwp.uiMapID))) end
-        if uwp.position and uwp.position.x and uwp.position.y then
-          add(("UserWaypoint.pos: %.4f, %.4f"):format(uwp.position.x, uwp.position.y))
-        end
-      end
-    else
-      add("UserWaypoint: nil")
-    end
-  end
-
-  if C_QuestLog and C_QuestLog.GetLogIndexForQuestID then
-    local idx = C_QuestLog.GetLogIndexForQuestID(questID)
-    add(("QuestLogIndex: %s"):format(idx and tostring(idx) or "(nil)"))
-  end
-  if C_QuestLog and C_QuestLog.GetQuestObjectives then
-    local objs = C_QuestLog.GetQuestObjectives(questID)
-    if type(objs) == "table" and #objs > 0 then
-      local first = objs[1]
-      if first and first.text then
-        add(("Objective[1]: %s"):format(tostring(first.text)))
-      end
-    else
-      add("Objectives: (none/unknown)")
-    end
-  end
-
   add(("TomTom: %s"):format(TomTomAvailable() and "loaded" or (IsTomTomInstalled() and "installed-not-loaded" or "not-installed")))
 
   if state.waypoint then
@@ -964,35 +1212,52 @@ local function PrintStatus()
 end
 
 -- ------------------------------------------------------------
--- Core logic
+-- Core logic (selection-driven)
 -- ------------------------------------------------------------
 
-local function RefreshForCurrentQuest()
-  local questID = state.questID
-  if not questID or questID == 0 then
-    ClearTrackingState()
+local function RefreshForCurrentSelection()
+  ResetTravelDecisionDiagnostics()
+
+  local mode, a, b, c = GetSuperTrackingSelection()
+
+  if mode == "quest" then
+    state.questID = a
+    if TryResolveAndSendWaypoint(a) then
+      state.retryCount = 0
+      return
+    end
+    dprint("No exposed waypoint yet; scheduling retries. Quest:", a)
+    ScheduleRetry()
     return
   end
 
-  if TryResolveAndSendWaypoint(questID) then
-    state.retryCount = 0
+  -- Not quest-selected: stop quest retry state
+  state.questID = 0
+  state.retryCount = 0
+  state.retryTimerActive = false
+
+  if mode == "userwaypoint" then
+    local playerMap = (C_Map and C_Map.GetBestMapForUnit) and C_Map.GetBestMapForUnit("player") or nil
+    if playerMap then ComputeUWDiagnostics(playerMap, a, b, c) end
+    if UseUserWaypoint(playerMap, a, b, c) then return end
+    RemoveWaypoint()
     return
   end
 
-  dprint("No exposed waypoint yet; scheduling retries. Quest:", questID)
-  ScheduleRetry()
+  if mode == "mapPin" then
+    local playerMap = (C_Map and C_Map.GetBestMapForUnit) and C_Map.GetBestMapForUnit("player") or nil
+    if playerMap then ComputeSTPinDiagnostics(playerMap, a, b, c) end
+    if UseSuperTrackedPin(playerMap, a, b, c) then return end
+    RemoveWaypoint()
+    return
+  end
+
+  RemoveWaypoint()
 end
 
 local function OnSuperTrackingChanged()
-  local newQuestID =
-    (C_SuperTrack and C_SuperTrack.GetSuperTrackedQuestID and
-     C_SuperTrack.GetSuperTrackedQuestID()) or 0
-
-  if newQuestID == state.questID then return end
-
-  ClearTrackingState()
-  state.questID = newQuestID
-  RefreshForCurrentQuest()
+  -- selection can change even if questID doesn't, so always refresh
+  RefreshForCurrentSelection()
 end
 
 -- ------------------------------------------------------------
@@ -1006,10 +1271,11 @@ f:RegisterEvent("QUEST_LOG_UPDATE")
 f:RegisterEvent("QUEST_WATCH_LIST_CHANGED")
 f:RegisterEvent("PLAYER_ENTERING_WORLD")
 f:RegisterEvent("ZONE_CHANGED_NEW_AREA")
+f:RegisterEvent("USER_WAYPOINT_UPDATED")
 
 f:SetScript("OnEvent", function(_, event, arg1)
   if event == "PLAYER_LOGIN" then
-    OnSuperTrackingChanged()
+    RefreshForCurrentSelection()
     ApplyPendingIfPossible()
 
   elseif event == "ADDON_LOADED" then
@@ -1021,16 +1287,15 @@ f:SetScript("OnEvent", function(_, event, arg1)
   elseif event == "SUPER_TRACKING_CHANGED" then
     OnSuperTrackingChanged()
 
+  elseif event == "USER_WAYPOINT_UPDATED" then
+    RefreshForCurrentSelection()
+
   elseif event == "QUEST_LOG_UPDATE" or event == "QUEST_WATCH_LIST_CHANGED" then
-    if state.questID and state.questID ~= 0 then
-      RefreshForCurrentQuest()
-    end
+    RefreshForCurrentSelection()
 
   elseif event == "PLAYER_ENTERING_WORLD" or event == "ZONE_CHANGED_NEW_AREA" then
-    if state.questID and state.questID ~= 0 then
-      dprint("Zone/instance transition:", event, "- refreshing quest waypoint")
-      RefreshForCurrentQuest()
-    end
+    dprint("Zone/instance transition:", event, "- refreshing")
+    RefreshForCurrentSelection()
   end
 end)
 
