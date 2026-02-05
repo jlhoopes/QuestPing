@@ -36,6 +36,19 @@
 --  - Copyable status popup
 --  - Diagnostics for NW/POI/UserWaypoint/SuperTrackedPin conversions
 --  - Updates instantly on SUPER_TRACKING_CHANGED and USER_WAYPOINT_UPDATED
+--
+-- Party Share + Panel (2026):
+--  - Share your resolved destination with party/instance group (addon comms)
+--  - On-screen Party Panel listing party members’ shared destinations
+--  - Click a party member to track THEIR destination with TomTom arrow
+--  - Panel behavior:
+--      * Hidden when solo
+--      * Maximized when in party
+--      * Minimized when in raid
+--      * Minimize button shows "-" when maximized and "+" when minimized
+--  - /qp toggle:
+--      * Layout mode: forces panel visible (even solo) so you can move/position it
+--      * While in layout mode, panel defaults to maximized (you can still minimize)
 
 local f = CreateFrame("Frame")
 
@@ -54,11 +67,7 @@ local state = {
   retryCount = 0,
   retryTimerActive = false,
 
-  lastSource = nil,        -- "NextWaypoint" | "NextWaypointConverted" | "NextWaypointAncestor"
-                           -- | "POI" | "POIConverted" | "POIAncestor"
-                           -- | "UserWaypoint" | "UserWaypointConverted" | "UserWaypointAncestor"
-                           -- | "SuperTrackedPin" | "SuperTrackedPinConverted" | "SuperTrackedPinAncestor"
-                           -- | nil
+  lastSource = nil,
   lastPOIMapUsed = nil,
   lastMode = "TravelSmart",
 
@@ -81,12 +90,12 @@ local state = {
   lastPOIConvertedTarget = nil, -- mapID
   lastPOIRejectReason = nil,
 
-  -- NW conversion diagnostics (more explicit)
+  -- NW conversion diagnostics
   lastNWOffMap = nil,
   lastNWConvertibleToPlayer = nil,
   lastNWConvertedTarget = nil, -- mapID
 
-  -- user waypoint (map pin) diagnostics
+  -- user waypoint diagnostics
   lastUWOffMap = nil,
   lastUWConvertibleToPlayer = nil,
   lastUWConvertedTarget = nil,
@@ -101,9 +110,35 @@ local state = {
   lastSTPinConvertedX = nil,
   lastSTPinConvertedY = nil,
   lastSTPinRejectReason = nil,
+
+  -- Party share state
+  partyShareEnabled = true,
+  partyPanelVisible = true,
+  partyPanelMinimized = false,
+  partyPanelLayoutMode = false, -- /qp toggle forces visible so you can place it
+
+  partyData = {},          -- [sender] = { sender, questID, title, mapID, x, y, ts }
+  partySelected = nil,     -- sender string
+  externalTarget = nil,    -- { sender, questID, title, mapID, x, y, ts }
+
+  -- internal: dry-run resolution without setting TomTom
+  _dryRun = false,
+  _dryRunResult = nil,
+
+  partyLastSendAt = 0,
 }
 
 local PREFIX = "|cFF4AA3FFQuestPing:|r"
+
+-- Addon comms prefix (keep short)
+local COMM_PREFIX = "QP_S1"
+
+-- Fallback version (kept in sync with QuestPing.toc)
+local ADDON_VERSION = "0.1.0"
+
+-- Broadcast throttling + staleness window
+local PARTY_SEND_THROTTLE = 2.0
+local PARTY_STALE_AFTER = 20
 
 local function dprint(...)
   if state.debug then
@@ -381,6 +416,9 @@ local function ClearTrackingState()
   state.lastSTPinConvertedX, state.lastSTPinConvertedY = nil, nil
   state.lastSTPinRejectReason = nil
 
+  state.externalTarget = nil
+  state.partySelected = nil
+
   RemoveWaypoint()
 end
 
@@ -502,9 +540,9 @@ local function GetWorldFromMapPos(fromMapID, fromX, fromY)
   local fromPos = CreateVector2D(fromX, fromY)
   local a, b = C_Map.GetWorldPosFromMapPos(fromMapID, fromPos)
   if b ~= nil then
-    return a, b -- continentID, worldPos
+    return a, b
   end
-  return nil, a -- sometimes returns only worldPos
+  return nil, a
 end
 
 function ConvertMapPos(fromMapID, fromX, fromY, toMapID)
@@ -571,6 +609,17 @@ end
 
 local function RequestWaypoint(mapID, x, y, questID, source, poiMapUsed)
   local title = GetQuestTitle(questID)
+
+  -- DRY RUN: used for party sharing to compute "best destination" without placing a waypoint
+  if state._dryRun then
+    state._dryRunResult = {
+      mapID = mapID, x = x, y = y,
+      questID = questID, title = title,
+      source = source, poiMapUsed = poiMapUsed,
+    }
+    return
+  end
+
   state.pending = {
     mapID = mapID, x = x, y = y, questID = questID,
     title = title, source = source, poiMapUsed = poiMapUsed
@@ -602,9 +651,18 @@ local function RequestWaypoint(mapID, x, y, questID, source, poiMapUsed)
   end
 end
 
--- For non-quest routing (pins)
 local function RequestWaypointCustom(mapID, x, y, title, source, poiMapUsed)
   title = title or "Waypoint"
+
+  if state._dryRun then
+    state._dryRunResult = {
+      mapID = mapID, x = x, y = y,
+      questID = 0, title = title,
+      source = source, poiMapUsed = poiMapUsed,
+    }
+    return
+  end
+
   state.pending = {
     mapID = mapID, x = x, y = y,
     questID = 0,
@@ -640,7 +698,7 @@ local function RequestWaypointCustom(mapID, x, y, title, source, poiMapUsed)
 end
 
 -- ------------------------------------------------------------
--- Travel-smart resolution logic (refined)
+-- Travel-smart resolution logic
 -- ------------------------------------------------------------
 
 local function ResetTravelDecisionDiagnostics()
@@ -904,12 +962,6 @@ end
 -- ------------------------------------------------------------
 
 local function GetSuperTrackingSelection()
-  -- Returns: mode, a, b, c
-  -- mode == "quest": a=questID
-  -- mode == "userwaypoint": a=uiMapID, b=x, c=y
-  -- mode == "mapPin": a=uiMapID, b=x, c=y
-  -- mode == nil: nothing supertracked
-
   local qid = (C_SuperTrack and C_SuperTrack.GetSuperTrackedQuestID and C_SuperTrack.GetSuperTrackedQuestID()) or 0
   if qid and qid ~= 0 then
     return "quest", qid
@@ -1024,15 +1076,379 @@ local function ScheduleRetry()
 end
 
 -- ------------------------------------------------------------
--- Extra debug probes (best-effort, never fatal)
+-- Party sharing: helpers + UI
 -- ------------------------------------------------------------
 
-local function SafeCall(label, fn)
-  local ok, res = pcall(fn)
-  if not ok then
-    return nil, ("(%s error: %s)"):format(label, tostring(res))
+local function PlayerFullName()
+  local n, r = UnitName("player")
+  if r and r ~= "" then return n .. "-" .. r end
+  return n
+end
+
+local function InPartyChannel()
+  if IsInGroup(LE_PARTY_CATEGORY_INSTANCE) then return "INSTANCE_CHAT" end
+  return "PARTY"
+end
+
+local function CommRegister()
+  if C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix then
+    C_ChatInfo.RegisterAddonMessagePrefix(COMM_PREFIX)
   end
-  return res, nil
+end
+
+local function Pack(fields)
+  return table.concat(fields, "|")
+end
+
+local function UnpackMsg(msg)
+  local t = {}
+  for part in string.gmatch(msg or "", "([^|]+)") do
+    t[#t+1] = part
+  end
+  return t
+end
+
+local function DryRunResolveCurrentSelection()
+  state._dryRun = true
+  state._dryRunResult = nil
+
+  local mode, a, b, c = GetSuperTrackingSelection()
+  if mode == "quest" then
+    TryResolveAndSendWaypoint(a)
+  elseif mode == "userwaypoint" then
+    local playerMap = (C_Map and C_Map.GetBestMapForUnit) and C_Map.GetBestMapForUnit("player") or nil
+    if playerMap then ComputeUWDiagnostics(playerMap, a, b, c) end
+    UseUserWaypoint(playerMap, a, b, c)
+  elseif mode == "mapPin" then
+    local playerMap = (C_Map and C_Map.GetBestMapForUnit) and C_Map.GetBestMapForUnit("player") or nil
+    if playerMap then ComputeSTPinDiagnostics(playerMap, a, b, c) end
+    UseSuperTrackedPin(playerMap, a, b, c)
+  end
+
+  state._dryRun = false
+  return state._dryRunResult
+end
+
+local function PartySendMyStatus(force)
+  if not state.partyShareEnabled then return end
+  if not IsInGroup() then return end
+  if not (C_ChatInfo and C_ChatInfo.SendAddonMessage) then return end
+
+  local now = GetTime()
+  if not force and (now - (state.partyLastSendAt or 0)) < PARTY_SEND_THROTTLE then
+    return
+  end
+  state.partyLastSendAt = now
+
+  local r = DryRunResolveCurrentSelection()
+  if not r or not r.mapID or not r.x or not r.y then
+    local payload = Pack({ "Q", "0", "NONE", "0", "0", "0", tostring(now) })
+    C_ChatInfo.SendAddonMessage(COMM_PREFIX, payload, InPartyChannel())
+    return
+  end
+
+  local qid = r.questID or 0
+  local title = (r.title or "")
+  title = title:gsub("|", "/")
+
+  local payload = Pack({
+    "Q",
+    tostring(qid),
+    title,
+    tostring(r.mapID or 0),
+    tostring(r.x or 0),
+    tostring(r.y or 0),
+    tostring(now),
+  })
+
+  C_ChatInfo.SendAddonMessage(COMM_PREFIX, payload, InPartyChannel())
+end
+
+-- -------------------------
+-- Party Panel UI
+-- -------------------------
+
+local PartyPanel
+local function PartyPanel_Refresh() end
+local function PartyPanel_MaybeShow() end
+
+local function PartyPanel_SetMinimized(minimized)
+  if not PartyPanel then return end
+  state.partyPanelMinimized = minimized and true or false
+
+  if PartyPanel.minBtn and PartyPanel.minBtn.text then
+    PartyPanel.minBtn.text:SetText(state.partyPanelMinimized and "+" or "-")
+  end
+
+  if state.partyPanelMinimized then
+    PartyPanel:SetSize(34, 34)
+
+    if PartyPanel.title then PartyPanel.title:Hide() end
+    if PartyPanel.hint then PartyPanel.hint:Hide() end
+    if PartyPanel.content then PartyPanel.content:Hide() end
+
+    if PartyPanel.rows then
+      for _, r in ipairs(PartyPanel.rows) do
+        r:Hide()
+      end
+    end
+  else
+    PartyPanel:SetSize(360, 230)
+
+    if PartyPanel.title then PartyPanel.title:Show() end
+    if PartyPanel.hint then PartyPanel.hint:Show() end
+    if PartyPanel.content then PartyPanel.content:Show() end
+  end
+
+  PartyPanel_Refresh()
+end
+
+local function PartyPanel_ApplyGroupRule()
+  if not IsInGroup() then
+    if PartyPanel then PartyPanel:Hide() end
+    return
+  end
+  if IsInRaid() then
+    PartyPanel_SetMinimized(true)
+  else
+    PartyPanel_SetMinimized(false)
+  end
+end
+
+local function PartyPanel_Create()
+  if PartyPanel then return end
+
+  local frame = CreateFrame("Frame", "QuestPingPartyPanel", UIParent, "BackdropTemplate")
+  frame:SetSize(360, 230)
+  frame:SetPoint("CENTER", UIParent, "CENTER", 420, 0)
+  frame:SetFrameStrata("DIALOG")
+  frame:SetMovable(true)
+  frame:EnableMouse(true)
+  frame:RegisterForDrag("LeftButton")
+  frame:SetScript("OnDragStart", frame.StartMoving)
+  frame:SetScript("OnDragStop", frame.StopMovingOrSizing)
+
+  frame:SetBackdrop({
+    bgFile = "Interface/Tooltips/UI-Tooltip-Background",
+    edgeFile = "Interface/Tooltips/UI-Tooltip-Border",
+    tile = true, tileSize = 16, edgeSize = 16,
+    insets = { left = 4, right = 4, top = 4, bottom = 4 }
+  })
+  frame:SetBackdropColor(0, 0, 0, 0.85)
+
+  local title = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+  title:SetPoint("TOPLEFT", 12, -10)
+  title:SetText("QuestPing — Party Quests")
+  frame.title = title
+
+  local hint = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  hint:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -4)
+  hint:SetText("Click a member to track their destination. /qp party clear to return.")
+  frame.hint = hint
+
+  local minBtn = CreateFrame("Button", nil, frame, "BackdropTemplate")
+  minBtn:SetSize(18, 18)
+  minBtn:SetPoint("TOPRIGHT", -6, -4)
+  minBtn:SetBackdrop({
+    bgFile = "Interface/Tooltips/UI-Tooltip-Background",
+    edgeFile = "Interface/Tooltips/UI-Tooltip-Border",
+    tile = true, tileSize = 16, edgeSize = 12,
+    insets = { left = 2, right = 2, top = 2, bottom = 2 }
+  })
+  minBtn:SetBackdropColor(0, 0, 0, 0.6)
+
+  local t = minBtn:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+  t:SetPoint("CENTER", 0, 0)
+  t:SetText("-")
+  minBtn.text = t
+  minBtn:SetScript("OnClick", function()
+    PartyPanel_SetMinimized(not state.partyPanelMinimized)
+  end)
+  frame.minBtn = minBtn
+
+  local content = CreateFrame("Frame", nil, frame)
+  content:SetPoint("TOPLEFT", 12, -58)
+  content:SetPoint("BOTTOMRIGHT", -12, 12)
+  frame.content = content
+
+  frame.rows = {}
+
+  frame:Hide()
+  PartyPanel = frame
+end
+
+local function PartyPanel_GetOrCreateRow(i)
+  local rows = PartyPanel.rows
+  if rows[i] then return rows[i] end
+
+  local row = CreateFrame("Button", nil, PartyPanel.content, "BackdropTemplate")
+  row:SetHeight(30)
+  row:SetPoint("TOPLEFT", 0, -(i-1)*32)
+  row:SetPoint("TOPRIGHT", 0, -(i-1)*32)
+
+  row:SetBackdrop({
+    bgFile = "Interface/Tooltips/UI-Tooltip-Background",
+    edgeFile = "Interface/Tooltips/UI-Tooltip-Border",
+    tile = true, tileSize = 16, edgeSize = 12,
+    insets = { left = 3, right = 3, top = 3, bottom = 3 }
+  })
+  row:SetBackdropColor(0.12, 0.12, 0.12, 0.35)
+
+  row.text = row:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+  row.text:SetPoint("LEFT", 8, 0)
+  row.text:SetJustifyH("LEFT")
+
+  row.status = row:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+  row.status:SetPoint("RIGHT", -8, 0)
+  row.status:SetJustifyH("RIGHT")
+
+  row:SetScript("OnClick", function()
+    if not row.data then return end
+    if row.data.questID == 0 or row.data.mapID == 0 or row.data.x == 0 or row.data.y == 0 then return end
+
+    state.partySelected = row.data.sender
+    state.externalTarget = {
+      sender = row.data.sender,
+      questID = row.data.questID,
+      title = row.data.title,
+      mapID = row.data.mapID,
+      x = row.data.x,
+      y = row.data.y,
+      ts = row.data.ts,
+    }
+
+    RunSafely("TrackPartyMember", function()
+      RefreshForCurrentSelection()
+    end)
+
+    PartyPanel_Refresh()
+  end)
+
+  rows[i] = row
+  return row
+end
+
+function PartyPanel_Refresh()
+  if not PartyPanel then return end
+  if not state.partyPanelVisible then PartyPanel:Hide(); return end
+
+  -- In layout mode: always show (even solo)
+  if state.partyPanelLayoutMode then
+    PartyPanel:Show()
+  else
+    if not IsInGroup() then PartyPanel:Hide(); return end
+    PartyPanel:Show()
+  end
+
+  -- If minimized, don't render rows; just show the button
+  if state.partyPanelMinimized then
+    if PartyPanel.rows then
+      for _, r in ipairs(PartyPanel.rows) do r:Hide() end
+    end
+    return
+  end
+
+  local now = GetTime()
+  local list = {}
+  for _, data in pairs(state.partyData) do
+    list[#list+1] = data
+  end
+  table.sort(list, function(a,b) return (a.sender or "") < (b.sender or "") end)
+
+  for _, r in ipairs(PartyPanel.rows) do r:Hide() end
+
+  local maxRows = 6
+  for i = 1, math.min(#list, maxRows) do
+    local data = list[i]
+    local row = PartyPanel_GetOrCreateRow(i)
+    row.data = data
+
+    local stale = (now - (data.ts or 0)) > PARTY_STALE_AFTER
+    local sel = (state.partySelected == data.sender)
+
+    local name = data.sender or "?"
+    local qtxt
+    if data.questID == 0 then
+      qtxt = "No shared quest"
+    elseif data.title and data.title ~= "" then
+      qtxt = data.title
+    else
+      qtxt = "Quest " .. tostring(data.questID)
+    end
+
+    row.text:SetText((sel and "➤ " or "") .. name .. " — " .. qtxt)
+    row.status:SetText(stale and "stale" or "")
+    row:SetBackdropColor(sel and 0.20 or 0.12, sel and 0.20 or 0.12, sel and 0.20 or 0.12, sel and 0.65 or 0.35)
+    row:Show()
+  end
+end
+
+local function PartyPanel_ForceShowForLayout()
+  PartyPanel_Create()
+  PartyPanel:ClearAllPoints()
+  PartyPanel:SetPoint("CENTER", UIParent, "CENTER", 0, 0) -- snap center so it's never "lost"
+  PartyPanel:Show()
+  PartyPanel_SetMinimized(false)
+  PartyPanel_Refresh()
+end
+
+function PartyPanel_MaybeShow()
+  if not state.partyPanelVisible then
+    if PartyPanel then PartyPanel:Hide() end
+    return
+  end
+
+  PartyPanel_Create()
+
+  -- Layout mode: force show so you can move it even solo
+  if state.partyPanelLayoutMode then
+    PartyPanel:Show()
+    if state.partyPanelMinimized == nil then
+      state.partyPanelMinimized = false
+    end
+    PartyPanel_Refresh()
+    return
+  end
+
+  -- Normal behavior: only show when grouped
+  if not IsInGroup() then
+    if PartyPanel then PartyPanel:Hide() end
+    return
+  end
+
+  PartyPanel:Show()
+  PartyPanel_ApplyGroupRule()
+  PartyPanel_Refresh()
+end
+
+local function PartyOnAddonMessage(prefix, msg, channel, sender)
+  if prefix ~= COMM_PREFIX then return end
+  if not sender or sender == "" then return end
+  sender = tostring(sender)
+
+  if sender == PlayerFullName() then return end
+
+  local parts = UnpackMsg(msg)
+  if parts[1] ~= "Q" then return end
+
+  local questID = tonumber(parts[2] or "0") or 0
+  local title = parts[3] or ""
+  local mapID = tonumber(parts[4] or "0") or 0
+  local x = tonumber(parts[5] or "0") or 0
+  local y = tonumber(parts[6] or "0") or 0
+  local ts = tonumber(parts[7] or tostring(GetTime())) or GetTime()
+
+  state.partyData[sender] = {
+    sender = sender,
+    questID = questID,
+    title = title,
+    mapID = mapID,
+    x = x,
+    y = y,
+    ts = ts,
+  }
+
+  PartyPanel_MaybeShow()
 end
 
 -- ------------------------------------------------------------
@@ -1044,149 +1460,13 @@ local function BuildStatusText_Unsafe()
   local function add(s) table.insert(lines, s) end
 
   add("QuestPing Status")
-  add(("Mode: %s"):format(state.lastMode or "TravelSmart"))
   if state.lastDecision then add(("Decision: %s"):format(state.lastDecision)) end
+  add(("PartyPanelVisible: %s | LayoutMode: %s | Minimized: %s"):format(
+    tostring(state.partyPanelVisible),
+    tostring(state.partyPanelLayoutMode),
+    tostring(state.partyPanelMinimized)
+  ))
 
-  local selMode, selA, selB, selC = GetSuperTrackingSelection()
-  add(("SuperTrackingSelection: %s"):format(selMode or "none"))
-  if selMode == "quest" then
-    add(("SelectedQuestID: %d"):format(selA))
-  elseif selMode == "userwaypoint" or selMode == "mapPin" then
-    add(("SelectedTarget: map=%d x=%.4f y=%.4f"):format(selA, selB, selC))
-    add(("SelectedTargetInfo: %s"):format(MapInfoLine(selA)))
-  end
-
-  local playerMap = (C_Map and C_Map.GetBestMapForUnit) and C_Map.GetBestMapForUnit("player") or nil
-  if playerMap then
-    add(("PlayerMap: %d"):format(playerMap))
-    add(("PlayerMapInfo: %s"):format(MapInfoLine(playerMap)))
-    local pos = (C_Map and C_Map.GetPlayerMapPosition) and C_Map.GetPlayerMapPosition(playerMap, "player") or nil
-    if pos then add(("PlayerPos: %.4f, %.4f"):format(pos.x, pos.y)) else add("PlayerPos: (unavailable)") end
-    add(("PlayerParentChain: %s"):format(FormatChain(GetParentChainIncludingSelf(playerMap, 10))))
-  else
-    add("PlayerMap: (unavailable)")
-  end
-
-  local questID = state.questID
-  if not questID or questID == 0 then
-    add("SuperTrackedQuest: none")
-
-    if C_SuperTrack and C_SuperTrack.GetSuperTrackedMapPin then
-      local pin, pinErr = SafeCall("GetSuperTrackedMapPin", function()
-        return C_SuperTrack.GetSuperTrackedMapPin()
-      end)
-      if pinErr then
-        add(("SuperTrackedMapPin: %s"):format(pinErr))
-      elseif pin == nil then
-        add("SuperTrackedMapPin: nil")
-      else
-        add(("SuperTrackedMapPin: %s"):format(type(pin) == "table" and "table" or tostring(pin)))
-      end
-    else
-      add("SuperTrackedMapPin: (API unavailable)")
-    end
-
-    if C_SuperTrack and C_SuperTrack.IsSuperTrackingUserWaypoint then
-      add(("IsSuperTrackingUserWaypoint: %s"):format(tostring(C_SuperTrack.IsSuperTrackingUserWaypoint())))
-    end
-
-    if C_Map and C_Map.GetUserWaypoint then
-      local uwp, uwpErr = SafeCall("GetUserWaypoint", function() return C_Map.GetUserWaypoint() end)
-      if uwpErr then
-        add(("UserWaypoint: %s"):format(uwpErr))
-      elseif uwp then
-        add(("UserWaypoint: %s"):format(type(uwp) == "table" and "table" or tostring(uwp)))
-        if type(uwp) == "table" then
-          if uwp.uiMapID then add(("UserWaypoint.uiMapID: %s"):format(tostring(uwp.uiMapID))) end
-          if uwp.position and uwp.position.x and uwp.position.y then
-            add(("UserWaypoint.pos: %.4f, %.4f"):format(uwp.position.x, uwp.position.y))
-          end
-        end
-      else
-        add("UserWaypoint: nil")
-      end
-    end
-
-    if state.lastUWConvertibleToPlayer then
-      add(("UserWaypointConvertibleToPlayer: %s"):format(state.lastUWConvertibleToPlayer))
-      if state.lastUWConvertedTarget and state.lastUWConvertedX and state.lastUWConvertedY then
-        add(("UserWaypointConverted: map=%d x=%.4f y=%.4f"):format(state.lastUWConvertedTarget, state.lastUWConvertedX, state.lastUWConvertedY))
-        add(("UserWaypointConvertedTargetInfo: %s"):format(MapInfoLine(state.lastUWConvertedTarget)))
-      end
-      if state.lastUWRejectReason then add(("UserWaypointRejectReason: %s"):format(state.lastUWRejectReason)) end
-    end
-    if state.lastSTPinConvertibleToPlayer then
-      add(("SuperTrackedPinConvertibleToPlayer: %s"):format(state.lastSTPinConvertibleToPlayer))
-      if state.lastSTPinConvertedTarget and state.lastSTPinConvertedX and state.lastSTPinConvertedY then
-        add(("SuperTrackedPinConverted: map=%d x=%.4f y=%.4f"):format(state.lastSTPinConvertedTarget, state.lastSTPinConvertedX, state.lastSTPinConvertedY))
-        add(("SuperTrackedPinConvertedTargetInfo: %s"):format(MapInfoLine(state.lastSTPinConvertedTarget)))
-      end
-      if state.lastSTPinRejectReason then add(("SuperTrackedPinRejectReason: %s"):format(state.lastSTPinRejectReason)) end
-    end
-
-    add(("TomTom: %s"):format(TomTomAvailable() and "loaded" or (IsTomTomInstalled() and "installed-not-loaded" or "not-installed")))
-    add(("Retry: %s (%d/8)"):format(state.retryTimerActive and "active" or "idle", state.retryCount or 0))
-    return table.concat(lines, "\n")
-  end
-
-  add(("SuperTrackedQuestID: %d"):format(questID))
-  add(("QuestTitle: %s"):format(GetQuestTitle(questID)))
-
-  local qpm = (C_QuestLog and C_QuestLog.GetMapForQuestPOIs and C_QuestLog.GetMapForQuestPOIs()) or nil
-  add(("QuestPOIMap: %s"):format(qpm and tostring(qpm) or "(nil)"))
-  if qpm then add(("QuestPOIMapInfo: %s"):format(MapInfoLine(qpm))) end
-
-  local nm,nx,ny = GetQuestWaypoint(questID)
-  if nm and nx and ny then
-    add(("NextWaypoint: map=%d x=%.4f y=%.4f"):format(nm, nx, ny))
-    if playerMap and nm ~= playerMap then
-      add(("NextWaypointOffMap: yes (playerMap=%d)"):format(playerMap))
-      add(("NextWaypointConvertibleToPlayer: %s"):format(state.lastNWConvertibleToPlayer or "unknown"))
-      if state.lastNWConvertedTarget and state.lastNWConvertedX and state.lastNWConvertedY then
-        add(("NextWaypointConverted: map=%d x=%.4f y=%.4f"):format(state.lastNWConvertedTarget, state.lastNWConvertedX, state.lastNWConvertedY))
-        add(("NextWaypointConvertedTargetInfo: %s"):format(MapInfoLine(state.lastNWConvertedTarget)))
-      end
-    end
-  else
-    add("NextWaypoint: nil nil nil")
-  end
-  if state.lastNWConvertFailed then add(("NextWaypointConvert: %s"):format(state.lastNWConvertFailed)) end
-  if state.lastNWRejected then add(("NextWaypointRejected: %s"):format(state.lastNWRejected)) end
-
-  local pm,px,py = GetQuestPOIWaypointBestEffort(questID)
-  if pm and px and py then
-    add(("POI: map=%d x=%.4f y=%.4f"):format(pm, px, py))
-    add(("POIMapInfo: %s"):format(MapInfoLine(pm)))
-    add(("POIParentChain: %s"):format(FormatChain(GetParentChainIncludingSelf(pm, 10))))
-
-    if playerMap then
-      add(("POIOffMap: %s"):format((pm ~= playerMap) and "yes" or "no"))
-      add(("POIConvertibleToPlayer: %s"):format(state.lastPOIConvertibleToPlayer or "unknown"))
-      if state.lastPOIConvertedTarget and state.lastPOIConvertedX and state.lastPOIConvertedY then
-        add(("POIConverted: map=%d x=%.4f y=%.4f (from %d)"):format(state.lastPOIConvertedTarget, state.lastPOIConvertedX, state.lastPOIConvertedY, pm))
-        add(("POIConvertedTargetInfo: %s"):format(MapInfoLine(state.lastPOIConvertedTarget)))
-      end
-      if state.lastPOIRejectReason then
-        add(("POIRejectReason: %s"):format(state.lastPOIRejectReason))
-      end
-    end
-  else
-    add("POI: none (missing or ambiguous)")
-  end
-
-  add(("TomTom: %s"):format(TomTomAvailable() and "loaded" or (IsTomTomInstalled() and "installed-not-loaded" or "not-installed")))
-
-  if state.waypoint then
-    add(("ActiveWaypoint: yes (%s)"):format(tostring(state.lastSource or "?")))
-    if state.lastMapID and state.lastX and state.lastY then
-      add(("ActiveCoords: map=%d x=%.4f y=%.4f"):format(state.lastMapID, state.lastX, state.lastY))
-    end
-    if state.lastPOIMapUsed then add(("POIMapUsed: %d"):format(state.lastPOIMapUsed)) end
-  else
-    add("ActiveWaypoint: no")
-  end
-
-  add(("Retry: %s (%d/8)"):format(state.retryTimerActive and "active" or "idle", state.retryCount or 0))
   return table.concat(lines, "\n")
 end
 
@@ -1215,8 +1495,39 @@ end
 -- Core logic (selection-driven)
 -- ------------------------------------------------------------
 
-local function RefreshForCurrentSelection()
+function RefreshForCurrentSelection()
   ResetTravelDecisionDiagnostics()
+
+  -- PARTY OVERRIDE takes priority
+  if state.externalTarget and state.externalTarget.mapID and state.externalTarget.x and state.externalTarget.y then
+    state.questID = 0
+    state.retryCount = 0
+    state.retryTimerActive = false
+
+    local playerMap = (C_Map and C_Map.GetBestMapForUnit) and C_Map.GetBestMapForUnit("player") or nil
+    local em, ex, ey = state.externalTarget.mapID, state.externalTarget.x, state.externalTarget.y
+
+    if playerMap and em ~= playerMap then
+      local tgt, cx, cy = FirstConvertibleTargetInPlayerChain(em, ex, ey, playerMap)
+      if tgt and cx and cy then
+        state.lastDecision = ("PartyOverride: Tracking %s (converted -> player chain %d)"):format(tostring(state.externalTarget.sender or "?"), tgt)
+        RequestWaypointCustom(tgt, cx, cy,
+          ("Party: %s — %s"):format(tostring(state.externalTarget.sender or "?"), tostring(state.externalTarget.title or "")),
+          "PartyMemberConverted"
+        )
+        PartySendMyStatus(false)
+        return
+      end
+    end
+
+    state.lastDecision = ("PartyOverride: Tracking %s"):format(tostring(state.externalTarget.sender or "?"))
+    RequestWaypointCustom(em, ex, ey,
+      ("Party: %s — %s"):format(tostring(state.externalTarget.sender or "?"), tostring(state.externalTarget.title or "")),
+      "PartyMember"
+    )
+    PartySendMyStatus(false)
+    return
+  end
 
   local mode, a, b, c = GetSuperTrackingSelection()
 
@@ -1224,14 +1535,14 @@ local function RefreshForCurrentSelection()
     state.questID = a
     if TryResolveAndSendWaypoint(a) then
       state.retryCount = 0
+      PartySendMyStatus(false)
       return
     end
-    dprint("No exposed waypoint yet; scheduling retries. Quest:", a)
     ScheduleRetry()
+    PartySendMyStatus(false)
     return
   end
 
-  -- Not quest-selected: stop quest retry state
   state.questID = 0
   state.retryCount = 0
   state.retryTimerActive = false
@@ -1239,24 +1550,32 @@ local function RefreshForCurrentSelection()
   if mode == "userwaypoint" then
     local playerMap = (C_Map and C_Map.GetBestMapForUnit) and C_Map.GetBestMapForUnit("player") or nil
     if playerMap then ComputeUWDiagnostics(playerMap, a, b, c) end
-    if UseUserWaypoint(playerMap, a, b, c) then return end
+    if UseUserWaypoint(playerMap, a, b, c) then
+      PartySendMyStatus(false)
+      return
+    end
     RemoveWaypoint()
+    PartySendMyStatus(false)
     return
   end
 
   if mode == "mapPin" then
     local playerMap = (C_Map and C_Map.GetBestMapForUnit) and C_Map.GetBestMapForUnit("player") or nil
     if playerMap then ComputeSTPinDiagnostics(playerMap, a, b, c) end
-    if UseSuperTrackedPin(playerMap, a, b, c) then return end
+    if UseSuperTrackedPin(playerMap, a, b, c) then
+      PartySendMyStatus(false)
+      return
+    end
     RemoveWaypoint()
+    PartySendMyStatus(false)
     return
   end
 
   RemoveWaypoint()
+  PartySendMyStatus(false)
 end
 
 local function OnSuperTrackingChanged()
-  -- selection can change even if questID doesn't, so always refresh
   RefreshForCurrentSelection()
 end
 
@@ -1273,16 +1592,34 @@ f:RegisterEvent("PLAYER_ENTERING_WORLD")
 f:RegisterEvent("ZONE_CHANGED_NEW_AREA")
 f:RegisterEvent("USER_WAYPOINT_UPDATED")
 
-f:SetScript("OnEvent", function(_, event, arg1)
+f:RegisterEvent("CHAT_MSG_ADDON")
+f:RegisterEvent("GROUP_ROSTER_UPDATE")
+
+f:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
   if event == "PLAYER_LOGIN" then
+    CommRegister()
+    PartyPanel_MaybeShow()
     RefreshForCurrentSelection()
     ApplyPendingIfPossible()
+    PartySendMyStatus(true)
+    -- Announce addon and version on login
+  local ver = (GetAddOnMetadata and GetAddOnMetadata("QuestPing", "Version")) or ADDON_VERSION or "?"
+  print(PREFIX .. " v" .. tostring(ver) .. " loaded")
 
   elseif event == "ADDON_LOADED" then
     if arg1 == "TomTom" then
-      dprint("TomTom loaded")
       ApplyPendingIfPossible()
     end
+
+  elseif event == "CHAT_MSG_ADDON" then
+    local prefix, msg, channel, sender = arg1, arg2, arg3, arg4
+    RunSafely("CHAT_MSG_ADDON", function()
+      PartyOnAddonMessage(prefix, msg, channel, sender)
+    end)
+
+  elseif event == "GROUP_ROSTER_UPDATE" then
+    PartyPanel_MaybeShow()
+    PartySendMyStatus(true)
 
   elseif event == "SUPER_TRACKING_CHANGED" then
     OnSuperTrackingChanged()
@@ -1294,8 +1631,9 @@ f:SetScript("OnEvent", function(_, event, arg1)
     RefreshForCurrentSelection()
 
   elseif event == "PLAYER_ENTERING_WORLD" or event == "ZONE_CHANGED_NEW_AREA" then
-    dprint("Zone/instance transition:", event, "- refreshing")
+    PartyPanel_MaybeShow()
     RefreshForCurrentSelection()
+    PartySendMyStatus(true)
   end
 end)
 
@@ -1332,10 +1670,51 @@ SlashCmdList["QUESTPING"] = function(msg)
       return
     end
 
+    -- NEW: /qp toggle (layout mode)
+    if msg == "toggle" then
+      state.partyPanelLayoutMode = not state.partyPanelLayoutMode
+      state.partyPanelVisible = true
+
+      if state.partyPanelLayoutMode then
+        print(PREFIX .. " Layout mode ON: party panel forced visible for positioning.")
+        PartyPanel_ForceShowForLayout()
+      else
+        print(PREFIX .. " Layout mode OFF: party panel follows group/raid rules.")
+        PartyPanel_MaybeShow()
+      end
+      return
+    end
+
+    if msg == "party show" then
+      state.partyPanelVisible = true
+      PartyPanel_MaybeShow()
+      print(PREFIX .. " Party panel shown")
+      return
+    end
+
+    if msg == "party hide" then
+      state.partyPanelVisible = false
+      if PartyPanel then PartyPanel:Hide() end
+      print(PREFIX .. " Party panel hidden")
+      return
+    end
+
+    if msg == "party clear" then
+      state.externalTarget = nil
+      state.partySelected = nil
+      print(PREFIX .. " Party override cleared (back to your tracking).")
+      RefreshForCurrentSelection()
+      PartyPanel_Refresh()
+      return
+    end
+
     print(PREFIX .. " Commands:")
-    print("  /qp status - Show status (chat + copyable popup)")
-    print("  /qp popup  - Reopen last status popup")
-    print("  /qp debug  - Toggle debug output")
-    print("  /qp clear  - Remove current waypoint")
+    print("  /qp status         - Show status (chat + copyable popup)")
+    print("  /qp popup          - Reopen last status popup")
+    print("  /qp debug          - Toggle debug output")
+    print("  /qp clear          - Remove current waypoint")
+    print("  /qp toggle         - Toggle layout mode (force show party panel so you can move it)")
+    print("  /qp party show|hide - Show/hide party panel")
+    print("  /qp party clear    - Stop tracking a party member and return to your own tracking")
   end)
 end
